@@ -1,157 +1,128 @@
 /**
- * sanitize-output.js
- * -----------------------------------------------------------------------------
- * Patrón de SANITIZACIÓN DETERMINISTA POST-LLM (genérico, sin datos reales).
+ * Deterministic post-LLM sanitization.
  *
- * Principio: el LLM PROPONE, un filtro de código VALIDA y LIMPIA la salida antes
- * de enviarla al usuario. El LLM nunca habla directo al canal. Esto convierte
- * una salida probabilística en un contrato verificable y corta clases enteras
- * de fallos (leaks de prompt, JSON malformado, alucinación de estructura).
+ * The model proposes, this code decides what reaches the user. It always
+ * returns the same shape: { text, action, leak, meta }.
  *
- * Se ejecuta como un Code node en n8n justo después del nodo del LLM. Devuelve
- * siempre un objeto con forma estable: { text, action, leak, meta }.
- *
- * Este archivo es un ejemplo de arquitectura. No contiene lógica de negocio de
- * ningún cliente ni secretos.
- * -----------------------------------------------------------------------------
+ * Generic example: no client logic, no secrets.
  */
 
 'use strict';
 
-// Marcadores que el system prompt del tenant NUNCA debería dejar salir al canal.
-// Si aparecen en la salida, es señal de fuga del prompt interno o de andamiaje.
+// Content the tenant's prompt should never let out. Checked against the whole
+// model output, because a leak outside `reply` still means the turn is tainted.
 const LEAK_MARKERS = [
   /system\s*prompt/i,
   /\bBEGIN\s+INSTRUCTIONS\b/i,
-  /\bassistant\s*:/i,          // el modelo "narrando" el turno en vez de responder
   /\byou are (an|a) (ai|assistant|language model)\b/i,
-  /\b(api[_-]?key|bearer|authorization)\b/i,
-  /\{\{\s*\$?\w+\s*\}\}/,       // plantillas sin resolver que escaparon al texto
+  /\{\{\s*\$?\w+\s*\}\}/, // unresolved template
+  // Credentials need a value next to them. Matching the bare words would block
+  // ordinary replies such as "you need prior authorization".
+  /\bapi[_-]?key\b["']?\s*[:=]/i,
+  /\bbearer\s+[\w.~+/-]{16,}/i,
+  /\bsk-[\w-]{20,}/,
 ];
 
-// Longitud máxima razonable de un turno de chat. Salidas gigantes suelen ser
-// el modelo volcando contexto o repitiéndose: se recortan.
+// The model narrating a dialogue instead of answering. Checked after a leading
+// label has been stripped, so "assistant: hello" is cleaned, not rejected.
+const ROLE_ECHO = /\bassistant\s*:/i;
+
+const ACTIONS = new Set(['none', 'handoff', 'schedule', 'capture_lead']);
+
+// A chat turn longer than this is usually the model dumping its context.
 const MAX_OUTPUT_CHARS = 1500;
 
+const DEFAULT_FALLBACK = "Sorry, I couldn't process that. Could you rephrase it?";
+
 /**
- * Intenta parsear la salida del LLM como JSON estructurado. Convención del
- * contrato con el modelo (definida en el system prompt):
- *   { "reply": "<texto para el usuario>", "action": "<none|handoff|schedule|capture_lead>" }
- * Si el modelo respondió texto plano, se degrada con gracia a { reply: raw }.
+ * Contract agreed with the model:
+ *   { "reply": "<text for the user>", "action": "<one of ACTIONS>" }
+ * Plain text is accepted as the reply. Broken JSON is not: sending it would
+ * show the user half of an internal structure.
  */
 function parseLLMOutput(raw) {
   if (typeof raw !== 'string') {
     return { reply: '', action: 'none', parseError: 'non_string_output' };
   }
 
-  const trimmed = raw.trim();
-
-  // El modelo a veces envuelve el JSON en fences ```json ... ```. Los quitamos.
-  const unfenced = trimmed
+  const text = raw
+    .trim()
     .replace(/^```(?:json)?/i, '')
     .replace(/```$/, '')
     .trim();
 
+  let parsed;
   try {
-    const obj = JSON.parse(unfenced);
-    return {
-      reply: typeof obj.reply === 'string' ? obj.reply : '',
-      action: normalizeAction(obj.action),
-      parseError: null,
-    };
-  } catch (_) {
-    // Degradación con gracia: tratamos toda la salida como el texto de respuesta.
-    return { reply: trimmed, action: 'none', parseError: 'not_json' };
+    parsed = JSON.parse(text);
+  } catch {
+    return /^[{[]/.test(text)
+      ? { reply: '', action: 'none', parseError: 'malformed_json' }
+      : { reply: text, action: 'none', parseError: 'not_json' };
   }
+
+  if (typeof parsed?.reply !== 'string') {
+    return { reply: '', action: 'none', parseError: 'missing_reply' };
+  }
+  return {
+    reply: parsed.reply,
+    action: ACTIONS.has(parsed.action) ? parsed.action : 'none',
+    parseError: null,
+  };
 }
 
-/** Solo se permite un conjunto cerrado de acciones. Cualquier otra → 'none'. */
-function normalizeAction(action) {
-  const allowed = new Set(['none', 'handoff', 'schedule', 'capture_lead']);
-  return allowed.has(action) ? action : 'none';
-}
-
-/** Detección de leak: true si algún marcador prohibido aparece en el texto. */
-function detectLeak(text) {
-  return LEAK_MARKERS.some((re) => re.test(text));
-}
-
-/**
- * Limpieza determinista del texto de respuesta:
- *  - colapsa espacios/blancos redundantes
- *  - elimina roles residuales al inicio ("assistant:", "bot:")
- *  - recorta a la longitud máxima en un límite de palabra
- */
+/** Strips a leading role label and collapses redundant whitespace. */
 function cleanText(text) {
-  let out = String(text || '')
+  return text
     .replace(/^\s*(assistant|bot|ai)\s*:\s*/i, '')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-
-  if (out.length > MAX_OUTPUT_CHARS) {
-    out = out.slice(0, MAX_OUTPUT_CHARS);
-    const lastSpace = out.lastIndexOf(' ');
-    if (lastSpace > 0) out = out.slice(0, lastSpace);
-    out += '…';
-  }
-  return out;
 }
 
-// Respuesta segura cuando la salida es inservible o filtró algo sensible.
-// Nunca reenvía la salida cruda del modelo: entrega un fallback neutro y marca
-// el turno para que el gate anti-leak decida no persistirlo (ver arquitectura).
-const SAFE_FALLBACK =
-  'Disculpá, no pude procesar eso correctamente. ¿Podés reformularlo?';
+/** Cuts at a word boundary. */
+function truncate(text) {
+  if (text.length <= MAX_OUTPUT_CHARS) return text;
+  const cut = text.slice(0, MAX_OUTPUT_CHARS);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${lastSpace > 0 ? cut.slice(0, lastSpace) : cut}…`;
+}
+
+function detectLeak(raw, reply) {
+  return LEAK_MARKERS.some((marker) => marker.test(raw)) || ROLE_ECHO.test(reply);
+}
 
 /**
- * Punto de entrada. Toma la salida cruda del LLM y devuelve un objeto estable.
- * @param {string} rawLLMOutput
- * @returns {{ text: string, action: string, leak: boolean, meta: object }}
+ * @param {unknown} rawOutput raw model output
+ * @param {object} [options]
+ * @param {string} [options.fallback] shown instead of a bad reply, in the tenant's language
+ * @returns {object} { text, action, leak, meta }
  */
-function sanitize(rawLLMOutput) {
-  const parsed = parseLLMOutput(rawLLMOutput);
-  const candidate = cleanText(parsed.reply);
+function sanitize(rawOutput, { fallback = DEFAULT_FALLBACK } = {}) {
+  const raw = typeof rawOutput === 'string' ? rawOutput : '';
+  const { reply, action, parseError } = parseLLMOutput(rawOutput);
+  const text = cleanText(reply);
+  const leak = detectLeak(raw, text);
 
-  // Un turno se considera sospechoso si: filtró marcadores, quedó vacío tras
-  // limpiar, o el modelo devolvió una acción fuera de contrato con texto nulo.
-  const leaked = detectLeak(candidate) || detectLeak(rawLLMOutput || '');
-  const empty = candidate.length === 0;
-
-  if (leaked || empty) {
+  if (leak || text === '') {
     return {
-      text: SAFE_FALLBACK,
+      text: fallback,
       action: 'none',
-      leak: leaked,            // el pipeline NO persiste turnos con leak=true
+      leak, // the caller must not store turns with leak === true
       meta: {
-        reason: leaked ? 'leak_detected' : 'empty_after_clean',
-        parseError: parsed.parseError,
-        originalLength: (rawLLMOutput || '').length,
+        reason: leak ? 'leak_detected' : 'empty_reply',
+        parseError,
+        originalLength: raw.length,
       },
     };
   }
 
+  const finalText = truncate(text);
   return {
-    text: candidate,
-    action: parsed.action,
+    text: finalText,
+    action,
     leak: false,
-    meta: {
-      parseError: parsed.parseError,   // 'not_json' es aceptable (texto plano)
-      originalLength: (rawLLMOutput || '').length,
-      finalLength: candidate.length,
-    },
+    meta: { parseError, originalLength: raw.length, finalLength: finalText.length },
   };
 }
 
-module.exports = { sanitize, parseLLMOutput, detectLeak, cleanText };
-
-// -----------------------------------------------------------------------------
-// Ejemplo de uso dentro de un Code node de n8n:
-//
-//   const { sanitize } = require('./sanitize-output');
-//   const raw = $json.llm_output;               // salida del nodo del LLM
-//   const result = sanitize(raw);
-//   // result.leak === true  -> el nodo de persistencia salta el INSERT al historial
-//   // result.text           -> lo único que se envía al canal
-//   return [{ json: result }];
-// -----------------------------------------------------------------------------
+module.exports = { sanitize };
