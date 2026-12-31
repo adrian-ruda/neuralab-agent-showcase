@@ -1,0 +1,21 @@
+# dedup: new, redelivered, same id in another tenant, inactive tenant, unknown tenant
+t
+f
+t
+f
+f
+# retrieval: nearest first, never another tenant, empty tenant still returns a row
+[{"chunk": "A near", "source": "a.md"}, {"chunk": "A far", "source": "a.md"}]
+[{"chunk": "A near", "source": "a.md"}]
+[]
+# persist: a clean turn stores both messages, a flagged turn stores only the user message
+user|hi
+assistant|hello
+user|again
+hello|t|2|f
+fallback|f|0|t
+# context: history in order, scoped to the tenant even when both share a contact id
+tenant_a|Persona A|gemini-2.5-flash|t|4|00000000-0000-0000-0000-00000000000a|new|2|[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}, {"role": "user", "content": "again"}]
+tenant_b|Persona B|gemini-2.5-flash|t|4|00000000-0000-0000-0000-00000000000b|new|0|[]
+# a message cannot be attached to a lead of another tenant
+23503

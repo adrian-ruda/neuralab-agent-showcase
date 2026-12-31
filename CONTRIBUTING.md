@@ -1,27 +1,12 @@
-# Sobre este repositorio
+# Contributing
 
-`neuralab-agent-showcase` es un **showcase técnico de arquitectura**, no un producto
-con desarrollo comunitario abierto. Su objetivo es documentar cómo Neuralab diseña y
-construye agentes conversacionales IA multi-tenant con RAG y hardening.
+This is a reference architecture, not a product, so feature pull requests are out
+of scope. Issues are welcome for mistakes in the code, the docs or the diagrams,
+and for questions about the design.
 
-## Contribuciones
+If you change `examples/sanitize-output.js` or `examples/smart-rag-check.js`, run
+`node scripts/sync-workflow.js` to copy the change into the workflow. A test fails
+when they differ.
 
-No buscamos pull requests de features. Sí son bienvenidos:
-
-- **Issues** que señalen errores en la documentación, en los diagramas o en los
-  ejemplos de código.
-- **Preguntas** de arquitectura: si algo del diseño no queda claro, abrí un issue y
-  lo explicamos.
-
-## Regla no negociable
-
-Ningún archivo de este repo puede contener credenciales, tokens, connection strings,
-datos personales, nombres de clientes reales ni identificadores de producción. Todo
-ejemplo es genérico y ficticio. Cualquier aporte debe respetar esto.
-
-## Contacto
-
-Neuralab — [neuralab.marketing](https://neuralab.marketing)
-
-Si estás evaluando un proyecto de agente conversacional (omnicanal, RAG, integración
-con CRM), escribinos: este repo es una muestra de cómo trabajamos.
+Nothing in this repository may contain credentials, personal data, real client
+names or production identifiers.

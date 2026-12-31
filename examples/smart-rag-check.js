@@ -1,108 +1,68 @@
 /**
- * smart-rag-check.js
- * -----------------------------------------------------------------------------
- * Patrón "SMART RAG CHECK" (genérico, sin datos reales).
+ * Smart RAG check: decide whether this turn needs the knowledge base.
  *
- * Problema: consultar la base de conocimiento (embeddings + retrieval) en CADA
- * turno infla el prompt y el costo de tokens sin aportar. En una conversación
- * real, el conocimiento de dominio se necesita al principio (el lead pregunta
- * "qué ofrecen", "cuánto cuesta", "cómo funciona"); ya avanzada la charla
- * (agendar, confirmar datos, hand-off) el contexto ya vive en el historial y
- * el RAG solo agrega ruido y latencia.
+ * Retrieving on every turn adds tokens and latency. Domain knowledge matters
+ * while the lead is asking what is offered; once they are booking, the context
+ * is already in the conversation history.
  *
- * Solución: una función determinista decide ANTES del retrieval si vale la pena
- * consultar RAG, según (a) la etapa de la conversación, (b) señales del mensaje
- * y (c) la config del tenant. Ahorra tokens sin sacrificar precisión temprana.
- *
- * Se ejecuta como un Code node en n8n, entre "cargar estado" y el retriever.
- * Si devuelve { useRag: false }, el flujo saltea el nodo de embeddings + query
- * vectorial y va directo a construir el contexto con el historial.
- * -----------------------------------------------------------------------------
+ * Generic example: no client logic, no secrets.
  */
 
 'use strict';
 
-// Etapas del funnel conversacional. En etapas tempranas el conocimiento de
-// dominio es valioso; en etapas tardías el historial ya contiene lo necesario.
-const KNOWLEDGE_HEAVY_STAGES = new Set(['new', 'discovery', 'qualifying']);
-const KNOWLEDGE_LIGHT_STAGES = new Set(['scheduling', 'confirming', 'handoff', 'closing']);
+// Same values as the CHECK on leads.stage in sql/schema.sql. A test keeps the
+// two lists in agreement.
+const EARLY_STAGES = new Set(['new', 'discovery', 'qualifying']);
+const LATE_STAGES = new Set(['qualified', 'scheduled', 'handed_off', 'closed']);
 
-// Señales léxicas de que el usuario pide información factual, aunque la etapa
-// esté avanzada (ej: reabre una duda de precio en pleno agendamiento).
+// A lead can reopen a factual question at any stage. English and Spanish,
+// because the agents behind this pattern serve both.
 const FACTUAL_INTENT = [
+  /\bhow much\b/i,
+  /\bpric(e|es|ing)\b/i,
+  /\bhours\b/i,
+  /\bdo you offer\b/i,
+  /\binclud(e|es|ed)\b/i,
+  /\bhow does\b.*\bwork\b/i,
+  /\bwhat (is|are)\b/i,
+  /\bdifference\b/i,
   /\bcu[aá]nto\b/i,
-  /\bprecio(s)?\b/i,
-  /\bhorario(s)?\b/i,
+  /\bprecios?\b/i,
+  /\bhorarios?\b/i,
   /\bofrec/i,
   /\bincluye\b/i,
-  /\bcómo funciona\b/i,
+  /\bc[oó]mo funciona\b/i,
   /\bqu[eé] es\b/i,
   /\bdiferencia\b/i,
 ];
 
-// A partir de este nº de turnos del usuario, asumimos que el contexto de dominio
-// ya fue provisto y elevamos el umbral para volver a consultar RAG.
+// Only reached when a tenant uses a stage this file does not know.
 const DEEP_CONVERSATION_TURNS = 6;
 
 /**
- * Decide si consultar RAG en este turno.
- *
  * @param {object} params
- * @param {string} params.stage        - etapa conversacional actual (de `leads.stage`)
- * @param {string} params.userMessage  - texto del turno del usuario
- * @param {number} params.userTurns    - cantidad de turnos del usuario en la conversación
- * @param {object} params.tenant       - config del tenant (de `bot_config`)
- * @returns {{ useRag: boolean, topK: number, reason: string }}
+ * @param {string} params.stage       current value of leads.stage
+ * @param {string} params.userMessage text of the user's turn
+ * @param {number} params.userTurns   user turns so far
+ * @param {object} params.tenant      row from bot_config
+ * @returns {object} { useRag, topK, reason }
  */
 function smartRagCheck({ stage, userMessage, userTurns, tenant }) {
-  const cfg = tenant || {};
-  const topK = Number.isInteger(cfg.rag_top_k) ? cfg.rag_top_k : 4;
+  const topK = Number.isInteger(tenant?.rag_top_k) ? tenant.rag_top_k : 4;
+  const decide = (useRag, reason) => ({ useRag, topK, reason });
 
-  // 1) El tenant puede tener RAG deshabilitado por completo (solo persona).
-  if (cfg.rag_enabled === false) {
-    return { useRag: false, topK, reason: 'rag_disabled_for_tenant' };
+  if (tenant?.rag_enabled === false) return decide(false, 'rag_disabled_for_tenant');
+
+  // An explicit question wins over the stage.
+  if (FACTUAL_INTENT.some((intent) => intent.test(String(userMessage ?? '')))) {
+    return decide(true, 'explicit_factual_intent');
   }
+  if (EARLY_STAGES.has(stage)) return decide(true, 'early_stage_knowledge_needed');
+  if (LATE_STAGES.has(stage)) return decide(false, 'late_stage_context_in_history');
 
-  const msg = String(userMessage || '');
-  const hasFactualIntent = FACTUAL_INTENT.some((re) => re.test(msg));
-
-  // 2) Intención factual explícita SIEMPRE gana: consultamos, sin importar la etapa.
-  if (hasFactualIntent) {
-    return { useRag: true, topK, reason: 'explicit_factual_intent' };
-  }
-
-  // 3) Etapas tempranas (descubrimiento/calificación): consultar por defecto.
-  if (KNOWLEDGE_HEAVY_STAGES.has(stage)) {
-    return { useRag: true, topK, reason: 'early_stage_knowledge_needed' };
-  }
-
-  // 4) Etapas tardías (agendar/confirmar/hand-off): saltear RAG.
-  if (KNOWLEDGE_LIGHT_STAGES.has(stage)) {
-    return { useRag: false, topK, reason: 'late_stage_context_in_history' };
-  }
-
-  // 5) Conversación ya profunda sin intención factual: el historial alcanza.
-  if (Number(userTurns) >= DEEP_CONVERSATION_TURNS) {
-    return { useRag: false, topK, reason: 'deep_conversation_no_new_intent' };
-  }
-
-  // 6) Por defecto conservador: si hay duda y la charla es corta, consultamos.
-  return { useRag: true, topK, reason: 'default_conservative' };
+  return Number(userTurns) >= DEEP_CONVERSATION_TURNS
+    ? decide(false, 'unknown_stage_deep_conversation')
+    : decide(true, 'unknown_stage_default');
 }
 
 module.exports = { smartRagCheck };
-
-// -----------------------------------------------------------------------------
-// Ejemplo de uso dentro de un Code node de n8n:
-//
-//   const { smartRagCheck } = require('./smart-rag-check');
-//   const decision = smartRagCheck({
-//     stage:       $json.lead.stage,
-//     userMessage: $json.message.text,
-//     userTurns:   $json.state.user_turns,
-//     tenant:      $json.tenant_config,
-//   });
-//   // decision.useRag === false -> el IF node saltea el retriever vectorial
-//   // decision.topK             -> LIMIT del retriever cuando sí se consulta
-//   return [{ json: { ...$json, rag_decision: decision } }];
-// -----------------------------------------------------------------------------

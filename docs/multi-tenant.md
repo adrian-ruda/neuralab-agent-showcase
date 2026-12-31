@@ -1,112 +1,70 @@
-# Multi-tenant — un cerebro, N clientes
+# Multi-tenant: one workflow, many clients
 
-El sistema está diseñado alrededor de una idea central: **un solo cerebro
-compartido atiende a muchos clientes (tenants)**. No hay un workflow por cliente
-ni un modelo por cliente. Hay un pipeline, y el comportamiento se resuelve por
-datos en tiempo de ejecución según el `bot_id`.
+There is no workflow per client. One pipeline serves all of them, and `bot_id`
+decides at run time which persona, knowledge and data apply.
 
-Esto es lo que hace al sistema económico de operar y rápido de escalar: sumar un
-cliente nuevo es un `INSERT`, no un fork.
+| | One workflow per client | One workflow, many tenants |
+|---|---|---|
+| Add a client | Copy and edit the flow | Insert config and knowledge |
+| Fix a bug | Once per copy | Once |
+| Ship a bug | Hits one client | Hits every client |
+| Customize deeply | Easy | Needs a config option |
 
----
+The third row is the price of the design, and the reason the shared path has
+tests.
 
-## El modelo
+## What varies by tenant
 
-```mermaid
-flowchart TD
-    subgraph Canales
-      A1[WhatsApp tenant_a]
-      B1[Widget tenant_b]
-      C1[Messenger tenant_c]
-    end
+| Aspect | Where it lives |
+|---|---|
+| Persona and rules | `bot_config.system_prompt` |
+| Model and retrieval settings | `llm_model`, `rag_enabled`, `rag_top_k` |
+| Active integrations | `bot_config.integrations` |
+| Knowledge | `knowledge` rows with that `bot_id` |
+| Leads, messages, telemetry | Rows with that `bot_id` |
 
-    A1 --> R{Router por bot_id}
-    B1 --> R
-    C1 --> R
+## Isolation
 
-    R --> CFG[(bot_config)]
-    CFG --> BRAIN[Cerebro LLM compartido<br/>Gemini 2.5 Flash + juez Claude]
+Three layers, from weakest to strongest:
 
-    BRAIN --> KA[(knowledge<br/>bot_id = tenant_a)]
-    BRAIN --> KB[(knowledge<br/>bot_id = tenant_b)]
-    BRAIN --> KC[(knowledge<br/>bot_id = tenant_c)]
+1. **Every query filters by `bot_id`.** The integration test loads two tenants
+   that share a contact id and checks that neither sees the other's rows.
+2. **Composite foreign keys.** `messages` and `turn_telemetry` reference
+   `leads (bot_id, id)`, so the database rejects a message attached to another
+   tenant's lead even if the code gets it wrong. This is tested too.
+3. **Row-Level Security.** Recommended in production and not included here. It
+   covers the case the first two do not: a query that forgets its filter.
 
-    BRAIN --> OUT[Sanitizador + integraciones]
-```
+Integration credentials stay in the n8n credential store. `bot_config` holds
+flags, never tokens.
 
-Un mismo cerebro procesa el tráfico de todos los tenants. Lo que cambia entre uno
-y otro vive en datos:
+## The vector index does not know about tenants
 
-- **Persona y reglas** → columna `system_prompt` de `bot_config`.
-- **Modelo y parámetros** → `llm_model`, `rag_top_k`, etc.
-- **Integraciones activas** → `integrations` (CRM, calendario, hand-off, canales).
-- **Conocimiento** → filas de `knowledge` con ese `bot_id`.
-- **Datos operativos** (leads, conversaciones, observabilidad) → siempre etiquetados
-  con `bot_id`.
+HNSW finds the nearest vectors first and applies `WHERE bot_id = ...` afterwards.
+When a small tenant shares a large table, most of the nearest vectors belong to
+others, and the query can return fewer than top-K rows, or none.
 
----
+Options, in the order I would try them:
 
-## Aislamiento de datos
+1. **Iterative scans**, from pgvector 0.8. `SET hnsw.iterative_scan =
+   strict_order` keeps scanning until enough rows pass the filter.
+2. **A partial index per tenant**, when there are few tenants and some are large.
+3. **Partitioning `knowledge` by `bot_id`**, when there are many.
 
-Cada tabla de datos lleva `bot_id` y **toda consulta filtra por él**. Un tenant
-nunca ve leads, conversaciones ni conocimiento de otro:
+A tenant with a few thousand chunks may not need the vector index at all: an exact
+scan over `idx_knowledge_bot` returns the true nearest rows.
 
-```sql
--- Retrieval de conocimiento: SIEMPRE acotado al tenant
-SELECT chunk, source
-FROM knowledge
-WHERE bot_id = $1              -- aislamiento por tenant
-ORDER BY embedding <=> $2
-LIMIT $3;
-```
-
-Para defensa en profundidad, en un despliegue productivo se recomienda además
-**Row-Level Security (RLS)** de Postgres por `bot_id`, de modo que el aislamiento
-no dependa solo de que cada query recuerde incluir el filtro, sino que lo imponga
-el motor de base de datos.
-
-El aislamiento de credenciales es parte del mismo principio: los tokens de cada
-integración se guardan por referencia a un vault de credenciales, nunca embebidos
-en el workflow ni en `bot_config`.
-
----
-
-## Onboarding de un cliente nuevo
-
-Dar de alta un tenant **no toca el pipeline**. El flujo es:
-
-1. **INSERT en `bot_config`** con la persona (system prompt), el modelo, los flags
-   de RAG e integraciones y los horarios del nuevo cliente.
-2. **Cargar la base de conocimiento**: se chunkean los documentos del cliente
-   (FAQ, catálogo, políticas), se generan sus embeddings y se insertan en
-   `knowledge` con el `bot_id` nuevo.
-3. **Conectar el canal**: apuntar el webhook del canal (ej. WhatsApp Business API)
-   al router y registrar las credenciales en el vault.
-4. **Listo.** El mismo cerebro ya atiende al cliente nuevo. Cero cambios de código,
-   cero despliegue, cero riesgo de regresión sobre los tenants existentes.
+## Adding a client
 
 ```sql
--- Alta de un tenant nuevo (ejemplo genérico)
-INSERT INTO bot_config (bot_id, display_name, system_prompt, integrations, business_hours)
+INSERT INTO bot_config (bot_id, display_name, system_prompt, integrations)
 VALUES (
   'tenant_d',
-  'Asistente de Acme',
-  'Sos el asistente de Acme. Respondé con precisión y derivá a un asesor cuando el usuario pida hablar con una persona...',
-  '{"crm": true, "calendar": true, "handoff": true, "channels": ["whatsapp"]}'::jsonb,
-  '{"mon_fri": "09:00-18:00", "sat": "10:00-13:00"}'::jsonb
+  'Acme assistant',
+  'You are the assistant for Acme. Be precise, and hand off to a person when asked.',
+  '{"crm": true, "handoff": true, "channels": ["whatsapp"]}'::jsonb
 );
 ```
 
----
-
-## Por qué importa
-
-| Enfoque | Sumar un cliente | Riesgo sobre los demás | Costo operativo |
-|---|---|---|---|
-| Un workflow por cliente | Duplicar y editar el flujo | Alto (drift entre copias) | Crece lineal, mantenimiento N× |
-| **Un cerebro, N tenants (este)** | `INSERT` de config + conocimiento | Nulo (mismo código para todos) | Amortizado; un fix beneficia a todos |
-
-Un cambio de arquitectura o una mejora de hardening se hace **una vez** y aplica a
-todos los tenants a la vez. Un bug se arregla **una vez**. Y como el pipeline es
-único, la observabilidad, los tests y el hardening se concentran en un solo lugar
-en lugar de dispersarse en decenas de copias divergentes.
+Then load the client's documents into `knowledge` as chunks with embeddings, and
+point their channel at the webhook. The workflow itself does not change.
